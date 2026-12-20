@@ -14,8 +14,8 @@ compatibility_date = "2026-11-01"
 JOB_TTL_SECONDS = "120"
 MAX_BODY_BYTES = "32768"
 
-# Create the namespace once, then paste its id here:
-#   npx wrangler kv namespace create JOBS
+# KV namespace binding. `binding` MUST be "JOBS" — the worker reads env.JOBS.
+# (Dashboard snippets may show "KV_BINDING"; that is only a placeholder name.)
 [[kv_namespaces]]
 binding = "JOBS"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "bb9ba0c4da814615935b586a90faa580"
