@@ -114,6 +114,19 @@ async function runSuite(label, callFn, freshJobs) {
     }
   });
 
+  await test('API fails closed when FERNET_KEY is missing', async () => {
+    const noKeyConfig = { ...parseConfig(process.env), fernetKey: '' };
+    const noKeyApp = createApp({ config: noKeyConfig, store: new MemoryStore(noKeyConfig.ttlSeconds) });
+    const noKeyCall = (method, path, options) => call(noKeyApp.fetch.bind(noKeyApp), method, path, options);
+    const post = await noKeyCall('POST', '/v1/report', {
+      token: TOKEN,
+      body: { job_id: 'JOB_TEST_NO_KEY' },
+    });
+    assert.equal(post.status, 503);
+    const list = await noKeyCall('GET', '/v1/jobs');
+    assert.equal(list.status, 503);
+  });
+
   await test('POST /v1/report upserts and refreshes one row', async () => {
     await freshJobs();
     const body = {
@@ -126,14 +139,17 @@ async function runSuite(label, callFn, freshJobs) {
     const first = await callFn('POST', '/v1/report', { token: TOKEN, body });
     assert.equal(first.status, 200);
     assert.equal(first.json.ok, true);
+    assert.equal(first.json.encoded, true);
 
     const again = await callFn('POST', '/v1/report', { token: TOKEN, body: { ...body, players: 9 } });
     assert.equal(again.status, 200);
 
     const list = await callFn('GET', '/v1/jobs');
     assert.equal(list.json.count, 1);
+    assert.equal(list.json.encoded, true);
     const job = list.json.jobs[0];
-    assert.equal(job.job_id, 'JOB_TEST_0001');
+    assert.notEqual(job.job_id, 'JOB_TEST_0001');
+    assert.ok(job.job_id.startsWith('gAAAAA'));
     assert.equal(job.players, 9);
     assert.equal(job.place_id, 2753915549);
     assert.equal(job.region, 'vn');
@@ -147,7 +163,7 @@ async function runSuite(label, callFn, freshJobs) {
 
     const byBoss = await callFn('GET', '/v1/jobs?boss=rip_indra');
     assert.equal(byBoss.json.count, 1);
-    assert.equal(byBoss.json.jobs[0].job_id, 'JOB_TEST_0001');
+    assert.ok(byBoss.json.jobs[0].job_id.startsWith('gAAAAA'));
 
     const byBossCi = await callFn('GET', '/v1/jobs?boss=RIP_INDRA');
     assert.equal(byBossCi.json.count, 1);
@@ -157,7 +173,8 @@ async function runSuite(label, callFn, freshJobs) {
 
     const excluded = await callFn('GET', '/v1/jobs?exclude=JOB_TEST_0001');
     assert.equal(excluded.json.count, 1);
-    assert.equal(excluded.json.jobs[0].job_id, 'JOB_TEST_0002');
+    assert.ok(excluded.json.jobs[0].job_id.startsWith('gAAAAA'));
+    assert.equal(excluded.json.jobs[0].players, 3);
 
     const limited = await callFn('GET', '/v1/jobs?limit=1');
     assert.equal(limited.json.jobs.length, 1);
@@ -181,11 +198,11 @@ async function runSuite(label, callFn, freshJobs) {
   await test('GET /v1/fullmoon is shorthand for event=fullmoon', async () => {
     const { json } = await callFn('GET', '/v1/fullmoon');
     assert.equal(json.count, 1);
-    assert.equal(json.jobs[0].job_id, 'JOB_TEST_0001');
+    assert.ok(json.jobs[0].job_id.startsWith('gAAAAA'));
   });
 
-  await test('GET /v1/jobs?encode=true returns opaque a->b tokens', async () => {
-    const { json } = await callFn('GET', '/v1/jobs?encode=true');
+  await test('GET /v1/jobs always returns opaque Fernet tokens', async () => {
+    const { json } = await callFn('GET', '/v1/jobs');
     assert.equal(json.encoded, true);
     const tok = json.jobs[0].job_id;
     assert.notEqual(tok, 'JOB_TEST_0001');
@@ -193,8 +210,7 @@ async function runSuite(label, callFn, freshJobs) {
     assert.ok(tok.startsWith('gAAAAA'), `unexpected token prefix: ${tok.slice(0, 8)}`);
     assert.ok(tok.length > 80);
     assert.match(tok, /^[A-Za-z0-9_-]+$/, 'token must be url-safe base64');
-    // raw id must NOT leak when encode=true
-    assert.ok(!json.jobs.some((j) => j.job_id === 'JOB_TEST_0001'));
+    assert.ok(!JSON.stringify(json).includes('JOB_TEST_0001'), 'plaintext job ID leaked');
   });
 
   await test('no /v1/decode endpoint exists (decode is client-side only)', async () => {
@@ -218,10 +234,12 @@ async function runSuite(label, callFn, freshJobs) {
     assert.equal(list.json.count, 1);
   });
 
-  await test('unknown route returns 404 JSON', async () => {
+  await test('unknown route returns branded 404 JSON', async () => {
     const { status, json } = await callFn('GET', '/v1/nope');
     assert.equal(status, 404);
     assert.equal(json.detail, 'Not Found');
+    assert.equal(json.by, 'Trieu');
+    assert.equal(json.discord, 'https://discord.gg/gkE38jAMg');
   });
 
   await test('malformed JSON body returns 400', async () => {
@@ -243,6 +261,38 @@ async function main() {
   const callNode = (m, p, o) => call(app.fetch.bind(app), m, p, o);
   await runSuite('Node app (in-memory store)', callNode, () => store.clear());
 
+  await test('GET / serves a branded landing page with Trieu Discord link', async () => {
+    const response = await app.fetch(new Request('http://test.local/'));
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') || '', /text\/html/);
+    const html = await response.text();
+    assert.match(html, /Built by Trieu/);
+    assert.match(html, /https:\/\/discord\.gg\/gkE38jAMg/);
+  });
+
+  await test('legacy plaintext rows migrate to encrypted values and opaque keys', async () => {
+    const legacyStore = new MemoryStore(config.ttlSeconds);
+    await legacyStore.put('LEGACY_JOB_0001', {
+      job_id: 'LEGACY_JOB_0001',
+      place_id: 2753915549,
+      players: 5,
+      bosses: [],
+      events: [],
+      region: null,
+    });
+    const legacyApp = createApp({ config, store: legacyStore });
+    const migrated = await call(legacyApp.fetch.bind(legacyApp), 'GET', '/v1/jobs');
+    assert.equal(migrated.status, 200);
+    assert.equal(migrated.json.count, 1);
+    assert.ok(migrated.json.jobs[0].job_id.startsWith('gAAAAA'));
+    assert.ok(!JSON.stringify(migrated.json).includes('LEGACY_JOB_0001'));
+    assert.equal(await legacyStore.get('LEGACY_JOB_0001'), null);
+    const stored = [...legacyStore.map.entries()];
+    assert.equal(stored.length, 1);
+    assert.notEqual(stored[0][0], 'LEGACY_JOB_0001');
+    assert.ok(stored[0][1].job_id.startsWith('gAAAAA'));
+  });
+
   // ---------- Part 2: Cloudflare Worker entry (mock KV) ----------
   const kv = new MockKv();
   const env = {
@@ -256,8 +306,15 @@ async function main() {
     call((req) => worker.fetch(req, env, ctx), m, p, o);
   await runSuite('Cloudflare Worker (mock KV binding)', callWorker, () => kv.data.clear());
 
-  await test('worker persists jobs in KV under job: prefix', async () => {
-    assert.ok([...kv.data.keys()].some((k) => k.startsWith('job:')), 'expected job:* keys in KV');
+  await test('worker persists encrypted rows under opaque KV indexes', async () => {
+    const records = [...kv.data.entries()].filter(([key]) => key.startsWith('job:'));
+    assert.ok(records.length > 0, 'expected job:* keys in KV');
+    assert.ok(records.every(([key]) => !key.includes('JOB_TEST_')), 'plaintext ID leaked into KV key');
+    for (const [, value] of records) {
+      const row = JSON.parse(value);
+      assert.ok(row.job_id.startsWith('gAAAAA'), 'KV value should store a Fernet token');
+      assert.ok(!row.job_id.includes('JOB_TEST_'));
+    }
     const health = await callWorker('GET', '/health');
     assert.equal(health.json.jobs, 1); // leftover JOB_TEST_0001
   });

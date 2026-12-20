@@ -8,7 +8,7 @@ import { createStore } from './store.js';
  * Bindings / configuration (wrangler.toml + secrets):
  *   JOBS             KV namespace binding (job storage, TTL per key)
  *   WRITE_TOKEN      secret — required for POST /v1/report and DELETE
- *   FERNET_KEY       secret — enables ?encode=true output
+ *   FERNET_KEY       secret — required; full job IDs are Fernet-encrypted before storage
  *   JOB_TTL_SECONDS  var (default 120; KV clamps to >= 60)
  *
  * Without the KV binding (bare `wrangler dev`), falls back to in-memory storage.

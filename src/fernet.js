@@ -33,6 +33,14 @@ export function base64urlToBytes(str) {
   return out;
 }
 
+/** Stable opaque storage index; plaintext job IDs never appear in KV key names. */
+export async function fingerprintJobId(jobId) {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(jobId))),
+  );
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 async function getKeys(fernetKey) {
   let entry = keyCache.get(fernetKey);
   if (entry) return entry;
