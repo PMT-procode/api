@@ -234,10 +234,12 @@ async function runSuite(label, callFn, freshJobs) {
     assert.equal(list.json.count, 1);
   });
 
-  await test('unknown route returns 404 JSON', async () => {
+  await test('unknown route returns branded 404 JSON', async () => {
     const { status, json } = await callFn('GET', '/v1/nope');
     assert.equal(status, 404);
     assert.equal(json.detail, 'Not Found');
+    assert.equal(json.by, 'Trieu');
+    assert.equal(json.discord, 'https://discord.gg/gkE38jAMg');
   });
 
   await test('malformed JSON body returns 400', async () => {
@@ -258,6 +260,15 @@ async function main() {
   const app = createApp({ config, store });
   const callNode = (m, p, o) => call(app.fetch.bind(app), m, p, o);
   await runSuite('Node app (in-memory store)', callNode, () => store.clear());
+
+  await test('GET / serves a branded landing page with Trieu Discord link', async () => {
+    const response = await app.fetch(new Request('http://test.local/'));
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') || '', /text\/html/);
+    const html = await response.text();
+    assert.match(html, /Built by Trieu/);
+    assert.match(html, /https:\/\/discord\.gg\/gkE38jAMg/);
+  });
 
   await test('legacy plaintext rows migrate to encrypted values and opaque keys', async () => {
     const legacyStore = new MemoryStore(config.ttlSeconds);

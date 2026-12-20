@@ -44,6 +44,8 @@ Do not put `WRITE_TOKEN` in a Roblox client or public script. A client-embedded 
 
 ## Routes
 
+- `GET /` shows the TrieuDZ-branded API landing page and Discord link.
+- Unknown paths return JSON 404 with the Trieu attribution and Discord invite.
 - `POST /v1/report` accepts a raw report, encrypts its full `job_id`, then stores it. Repeated reports of the same raw ID refresh the same row. Requires `WRITE_TOKEN` and `FERNET_KEY`.
 - `GET /v1/jobs` lists jobs. Each `job_id` is always a Fernet token (`encoded: true`); `?encode=true` is no longer needed. Supports `event=`, `boss=`, `exclude=<raw_job_id>`, and `limit` up to 1000.
 - `GET /v1/fullmoon` is shorthand for `GET /v1/jobs?event=fullmoon`.

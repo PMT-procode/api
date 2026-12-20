@@ -62,6 +62,57 @@ export function createApp({ config, store } = {}) {
     return [...byStorageId.values()];
   }
 
+  /** Branded API landing page. */
+  app.get('/', (c) => c.html(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090d18">
+  <title>TrieuDZ · Job Index API</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body { min-height: 100vh; margin: 0; display: grid; place-items: center; padding: 24px; color: #e8eefc; background: radial-gradient(ellipse at 15% 10%, #173d42 0, transparent 38%), radial-gradient(ellipse at 90% 80%, #262252 0, transparent 42%), #090d18; }
+    main { width: min(720px, 100%); padding: clamp(28px, 6vw, 52px); border: 1px solid #ffffff20; border-radius: 28px; background: linear-gradient(145deg, #131d2ae8, #101321f0); box-shadow: 0 28px 90px #0008; }
+    .eyebrow { color: #7bf2c3; font-size: 12px; font-weight: 800; letter-spacing: .2em; text-transform: uppercase; }
+    h1 { margin: 14px 0 10px; font-size: clamp(34px, 8vw, 58px); line-height: 1.02; letter-spacing: -.05em; }
+    h1 span { color: #7bf2c3; }
+    .intro { max-width: 560px; color: #aebbd0; font-size: 16px; line-height: 1.7; }
+    .links { display: flex; flex-wrap: wrap; gap: 12px; margin: 26px 0 34px; }
+    a { color: inherit; text-decoration: none; }
+    .button { display: inline-flex; align-items: center; gap: 9px; padding: 12px 17px; border-radius: 13px; font-weight: 750; }
+    .discord { color: #08120f; background: #7bf2c3; }
+    .health { border: 1px solid #ffffff2b; background: #ffffff0a; }
+    h2 { margin: 0 0 14px; color: #dce7f8; font-size: 14px; letter-spacing: .08em; text-transform: uppercase; }
+    .routes { display: grid; gap: 10px; }
+    .route { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 12px 14px; border: 1px solid #ffffff12; border-radius: 12px; background: #ffffff06; color: #acb8ca; font-size: 14px; }
+    code { color: #86d9ff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .method { min-width: 48px; color: #7bf2c3; font-size: 11px; font-weight: 900; }
+    footer { margin-top: 30px; color: #78869d; font-size: 13px; }
+    footer a { color: #7bf2c3; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="eyebrow">Blox Fruits · API</div>
+    <h1>Job Index <span>API</span></h1>
+    <p class="intro">A lightweight job-report API. Job IDs are encrypted before storage; decoding stays client-side.</p>
+    <div class="links">
+      <a class="button discord" href="https://discord.gg/gkE38jAMg" target="_blank" rel="noopener noreferrer">Join TrieuDZ Discord ↗</a>
+      <a class="button health" href="/health">Check API health</a>
+    </div>
+    <h2>Endpoints</h2>
+    <div class="routes">
+      <div class="route"><span class="method">GET</span><code>/health</code><span>service status</span></div>
+      <div class="route"><span class="method">GET</span><code>/v1/jobs</code><span>encrypted job list</span></div>
+      <div class="route"><span class="method">POST</span><code>/v1/report</code><span>submit a job report · token required</span></div>
+    </div>
+    <footer>Built by Trieu · <a href="https://discord.gg/gkE38jAMg" target="_blank" rel="noopener noreferrer">discord.gg/gkE38jAMg</a></footer>
+  </main>
+</body>
+</html>`));
+
   /** GET /health */
   app.get('/health', async (c) => {
     const rows = await st.list();
@@ -180,7 +231,11 @@ export function createApp({ config, store } = {}) {
     return c.json({ deleted: existed });
   });
 
-  app.notFound((c) => c.json({ detail: 'Not Found' }, 404));
+  app.notFound((c) => c.json({
+    detail: 'Not Found',
+    by: 'Trieu',
+    discord: 'https://discord.gg/gkE38jAMg',
+  }, 404));
 
   app.onError((err, c) => {
     if (err instanceof ValidationError) return c.json({ detail: err.message }, err.status);
