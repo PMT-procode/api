@@ -1,0 +1,19 @@
+# Cloudflare Workers entry point (KV-backed store).
+# Deploy:  npx wrangler deploy
+# Local:   npx wrangler dev
+name = "blox-fruits-job-index-api"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+# Non-secret settings. WRITE_TOKEN and FERNET_KEY are secrets, set them with:
+#   npx wrangler secret put WRITE_TOKEN
+#   npx wrangler secret put FERNET_KEY
+[vars]
+JOB_TTL_SECONDS = "120"
+MAX_BODY_BYTES = "32768"
+
+# Create the namespace once, then paste its id here:
+#   npx wrangler kv namespace create JOBS
+[[kv_namespaces]]
+binding = "JOBS"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

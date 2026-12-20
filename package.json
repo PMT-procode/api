@@ -1,0 +1,22 @@
+{
+  "name": "blox-fruits-job-index-api",
+  "version": "2.0.0",
+  "description": "Small API for indexing server reports. Runs on Node.js locally or Cloudflare Workers + KV.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node test/test.js",
+    "dev:worker": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.0",
+    "hono": "^4.6.0"
+  },
+  "license": "MIT"
+}
