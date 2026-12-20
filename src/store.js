@@ -26,8 +26,9 @@ export class MemoryStore {
 
   async put(id, row) {
     this.clean();
-    // Idempotent upsert: repeated heartbeats refresh one row, not duplicate jobs.
-    this.map.set(id, { ...row, job_id: id, updated_at: epochNow() });
+    // `id` is an opaque storage index; row.job_id may be an encrypted Fernet token.
+    // Repeated heartbeats refresh the same index rather than duplicate jobs.
+    this.map.set(id, { ...row, updated_at: epochNow() });
   }
 
   async get(id) {
@@ -57,7 +58,7 @@ export class KvStore {
   }
 
   async put(id, row) {
-    await this.kv.put(`job:${id}`, JSON.stringify({ ...row, job_id: id, updated_at: epochNow() }), {
+    await this.kv.put(`job:${id}`, JSON.stringify({ ...row, updated_at: epochNow() }), {
       expirationTtl: this.ttlSeconds,
     });
   }
