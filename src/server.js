@@ -1,27 +1,23 @@
-'use strict';
+import { serve } from '@hono/node-server';
+import { parseConfig } from './config.js';
+import { createApp } from './app.js';
+import { MemoryStore } from './store.js';
 
-const config = require('./config');
-const { createApp } = require('./app');
-const store = require('./store');
+const config = parseConfig(process.env);
+const store = new MemoryStore(config.ttlSeconds);
+const app = createApp({ config, store });
 
-const app = createApp();
+serve({ fetch: app.fetch, port: config.port, hostname: config.host });
 
-const server = app.listen(config.port, config.host, () => {
-  // eslint-disable-next-line no-console
-  console.log(
-    `Blox Fruits Job Index API listening on http://${config.host}:${config.port} ` +
-      `(ttl=${config.ttlSeconds}s, write_token=${config.writeToken ? 'set' : 'NOT SET'}, ` +
-      `fernet=${config.fernetKey ? 'set' : 'off'})`
-  );
-});
+console.log(
+  `Blox Fruits Job Index API (Node) listening on http://${config.host}:${config.port} ` +
+    `(ttl=${config.ttlSeconds}s, write_token=${config.writeToken ? 'set' : 'NOT SET'}, ` +
+    `fernet=${config.fernetKey ? 'set' : 'off'})`,
+);
 
 function shutdown() {
   store.clear();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000).unref();
+  process.exit(0);
 }
-
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
-
-module.exports = { app, server };

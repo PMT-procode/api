@@ -1,40 +1,27 @@
-'use strict';
+import { httpError } from './errors.js';
 
-const crypto = require('node:crypto');
-const config = require('./config');
+function normalize(header) {
+  if (!header) return null;
+  return header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
+}
+
+function equalStrings(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
 
 /**
- * Require the shared write token (same semantics as the Python service:
- * `Authorization: Bearer <WRITE_TOKEN>`, with the `Bearer ` prefix optional).
+ * Require the shared write token (same semantics as the original service:
+ * `Authorization: Bearer <WRITE_TOKEN>`, `Bearer ` prefix optional).
  * If WRITE_TOKEN is not configured, every write is rejected.
+ * Throws a 401 HTTP error on failure.
  */
-function checkToken(value) {
+export function assertToken(header, config) {
+  const value = normalize(header);
   const expected = config.writeToken;
-  if (!expected || !value) {
-    const err = new Error('valid write token required');
-    err.status = 401;
-    throw err;
-  }
-  const a = Buffer.from(String(value));
-  const b = Buffer.from(expected);
-  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
-  if (!ok) {
-    const err = new Error('valid write token required');
-    err.status = 401;
-    throw err;
+  if (!expected || !value || !equalStrings(value, expected)) {
+    throw httpError(401, 'valid write token required');
   }
 }
-
-/** Express middleware guarding write endpoints. */
-function requireToken(req, res, next) {
-  try {
-    const header = req.get('authorization') || '';
-    const value = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
-    checkToken(value || null);
-    next();
-  } catch (err) {
-    next(err);
-  }
-}
-
-module.exports = { checkToken, requireToken };

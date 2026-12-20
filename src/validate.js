@@ -1,15 +1,13 @@
-'use strict';
-
 /**
- * Payload validation mirroring the Pydantic `Report` model of the Python service:
+ * Payload validation mirroring the Pydantic `Report` model of the original service:
  *   job_id: str (8..128), place_id: int > 0 (default 2753915549),
  *   players: int 0..100 (default 0), bosses: list[str] <= 50,
  *   events: list[str] <= 50, region: str|null <= 32
  */
 
-const DEFAULT_PLACE_ID = 2753915549;
+export const DEFAULT_PLACE_ID = 2753915549;
 
-class ValidationError extends Error {
+export class ValidationError extends Error {
   constructor(message) {
     super(message);
     this.status = 422;
@@ -43,7 +41,7 @@ function checkStringList(value, field, maxLen) {
   return value;
 }
 
-function validateReport(body) {
+export function validateReport(body) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     throw new ValidationError('request body must be a JSON object');
   }
@@ -82,5 +80,3 @@ function validateReport(body) {
 
   return { job_id: jobId, place_id: placeId, players, bosses, events, region };
 }
-
-module.exports = { validateReport, ValidationError };

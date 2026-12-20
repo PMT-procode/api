@@ -1,66 +1,106 @@
-# Blox Fruits Job Index API (Node.js)
+# Blox Fruits Job Index API
 
-Small Node.js/Express service for indexing server reports. It does not inspect Roblox servers; a permitted, trusted reporter must submit observations. Use only with Roblox-compliant tools and your own authorized experience.
+Small API for indexing server reports. It does not inspect Roblox servers; a permitted, trusted reporter must submit observations. Use only with Roblox-compliant tools and your own authorized experience.
 
-This is a full port of the original FastAPI service — every endpoint, validation rule, and auth behaviour is preserved.
+Runs in two modes from **one codebase** (Hono, all `.js`):
 
-## Run
+- **Node.js locally** — in-memory store (`npm start`)
+- **Cloudflare Workers** — KV storage (`npx wrangler deploy`)
+
+> **No decode endpoint by design.** The server only *encodes* job IDs (`a → b`).
+> Decoding happens inside your own client (Lua script) with its own copy of
+> `FERNET_KEY`, so nobody can use your server to translate `b → a` ("sài chùa").
+
+## Run locally (Node)
 
 ```sh
 npm install
-export WRITE_TOKEN="$(node -e 'console.log(require("crypto").randomBytes(48).toString("base64url"))')"
+export WRITE_TOKEN="$(node -e 'console.log(Buffer.from(crypto.getRandomValues(new Uint8Array(48))).toString("base64url"))')"
 export JOB_TTL_SECONDS=120
-# Optional encryption-at-rest/response key (url-safe base64, 32 bytes):
-export FERNET_KEY="$(node -e 'console.log(require("crypto").randomBytes(32).toString("base64url"))')"
-npm start            # or: npm run dev (auto-restart on change)
+export FERNET_KEY="$(node -e 'console.log(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"))')"
+npm start            # or: npm run dev (auto-restart)
 ```
 
-Service listens on `http://0.0.0.0:8000` (`PORT`/`HOST` env vars override).
+Listens on `http://0.0.0.0:8000` (`PORT` / `HOST` env vars override).
 
-API docs: this port serves plain JSON endpoints; the original OpenAPI spec lives at `/docs` on the Python service. In production put behind an HTTPS reverse proxy. Do not put the write token or Fernet secret in a public client. `Authorization: Bearer <WRITE_TOKEN>` is required for writes.
+## Deploy on Cloudflare Workers
 
-## Environment variables
+```sh
+npm install -g wrangler   # or use npx
+wrangler login
+wrangler kv namespace create JOBS        # → copy the returned id
+# paste that id into wrangler.toml ([[kv_namespaces]].id)
+wrangler secret put WRITE_TOKEN          # paste a strong random token
+wrangler secret put FERNET_KEY           # paste the SAME key your Lua script uses
+wrangler deploy                          # or: npm run deploy
+```
 
-| Variable | Default | Purpose |
+Local worker dev: `npx wrangler dev` (falls back to in-memory storage if the KV binding is absent).
+
+| Binding / var | Where | Purpose |
 | --- | --- | --- |
-| `WRITE_TOKEN` | *(empty)* | Shared secret for write endpoints; if unset, **all writes are rejected** |
-| `JOB_TTL_SECONDS` | `120` | Jobs older than this are dropped on every read/write |
-| `FERNET_KEY` | *(empty)* | Optional url-safe base64 32-byte key enabling `encode=true` / `/v1/decode` |
-| `PORT` | `8000` | HTTP port |
-| `HOST` | `0.0.0.0` | Bind address |
-| `MAX_BODY_BYTES` | `32768` | Request body size cap |
+| `JOBS` | KV namespace | job storage with per-key TTL (min 60s; `JOB_TTL_SECONDS` clamped) |
+| `WRITE_TOKEN` | secret | required for `POST /v1/report`, `DELETE /v1/jobs/:id` |
+| `FERNET_KEY` | secret | enables `?encode=true` output (32-byte url-safe base64) |
+| `JOB_TTL_SECONDS` | var (default 120) | stale-job TTL |
+| `MAX_BODY_BYTES` | var (default 32768) | request body cap |
+
+Never put `WRITE_TOKEN` or `FERNET_KEY` in a public client or in `wrangler.toml` `[vars]`.
 
 ## Routes
 
 - `POST /v1/report` upserts a job report; same job ID refreshes rather than duplicates. *(token required)*
-- `GET /v1/jobs?event=fullmoon` / `GET /v1/fullmoon` lists all matching fresh jobs (default maximum 100; set `limit` up to 1000; `encode=true` returns encrypted IDs when `FERNET_KEY` is set).
-- `GET /v1/jobs?boss=rip_indra` filters boss name (case-insensitive); `exclude=<job_id>` skips one job.
-- `GET /v1/events` gives event → number of reported jobs; `/v1/bosses` gives boss → number of jobs.
-- `POST /v1/decode` decrypts an encoded job ID. *(token required — do not publish)*
-- `GET /health` checks service status.
+- `GET /v1/jobs?event=fullmoon` / `GET /v1/fullmoon` lists fresh jobs (`limit` up to 1000; `encode=true` returns opaque IDs when `FERNET_KEY` is set; `exclude=<job_id>` skips one; `boss=` case-insensitive).
+- `GET /v1/events` → event → job count; `GET /v1/bosses` → boss → job count.
+- `GET /health` → `{ok, jobs, ttl_seconds}`.
 - `DELETE /v1/jobs/{job_id}` manually removes a job. *(token required)*
+- ~~`POST /v1/decode`~~ **intentionally removed** — decoding is client-side only.
 
 Report example:
 
 ```sh
-curl -X POST http://localhost:8000/v1/report \
+curl -X POST https://YOUR_WORKER.workers.dev/v1/report \
  -H "Authorization: Bearer $WRITE_TOKEN" -H 'Content-Type: application/json' \
  -d '{"job_id":"ROBLOX_JOB_ID","players":8,"bosses":["rip_indra"],"events":["fullmoon"]}'
 ```
+
+## Encode flow: how `a` becomes `b`
+
+```
+env FERNET_KEY = base64url( Signing-key(16B) ‖ Encryption-key(16B) )   # same key for server + your Lua
+
+GET /v1/jobs?encode=true
+  job_id "a" = "ROBLOX_JOB_123"
+       │  encrypt (AES-128-CBC + HMAC-SHA256, Fernet spec)
+       ▼
+  job_id "b" = "gAAAAABrJ-woU7R1NxCHUhopUrlCb8fgHzKQr-6u3VPHQuLe_G..."
+```
+
+`b` is `base64url( 0x80 ‖ timestamp(8B) ‖ IV(16B) ‖ AES-128-CBC(a) ‖ HMAC-SHA256 )`.
+Without the key nobody can read or tamper with `b` (tampering breaks the HMAC).
+
+**Your Lua script decodes locally** with the same `FERNET_KEY` (AES-128-CBC decrypt + HMAC check) — the server has no decode route, so third parties cannot ask *your* API to translate `b → a`.
+
+> ⚠️ Honest limitation (same as the original service): if the key is embedded
+> in a script that runs on the client, a determined user can extract it — the
+> encoding is obfuscation, not access control. Keeping the key server-side and
+> never shipping decode to untrusted clients is what makes it hold up.
 
 ## Project layout
 
 ```
 src/
-  server.js    # entry point: HTTP listen + graceful shutdown
-  app.js       # Express app: JSON body parsing, error handling, 404
-  routes.js    # all /v1 routes (report, jobs, events, bosses, fullmoon, decode, delete)
-  store.js     # in-memory job store with TTL cleanup + idempotent upsert
-  auth.js      # timing-safe write-token check (Bearer optional, as in the Python port)
-  fernet.js    # Fernet encrypt/decrypt via node:crypto (Python-Fernet compatible)
-  validate.js  # payload validation mirroring the Pydantic Report model
-  config.js    # env configuration
-test/test.js   # end-to-end tests against the app (npm test)
+  worker.js    # Cloudflare Workers entry (KV-backed, cached app per env)
+  server.js    # Node.js entry (in-memory store)
+  app.js       # Hono app: all routes, validation, error/404 handling
+  store.js     # MemoryStore + KvStore (same async interface)
+  auth.js      # timing-safe write-token check
+  fernet.js    # Fernet ENCODE via Web Crypto (no decrypt in this codebase)
+  validate.js  # payload validation (Pydantic Report equivalent)
+  config.js    # env config for both platforms
+  errors.js    # httpError helper
+test/test.js   # 25 tests: Node app + Worker entry with mock KV (npm test)
+wrangler.toml  # Cloudflare deploy config
 ```
 
 ## Tests
@@ -69,12 +109,8 @@ test/test.js   # end-to-end tests against the app (npm test)
 npm test
 ```
 
-Covers: health, auth rejection, report validation/upsert, job listing + filters, event/boss summaries, fullmoon shorthand, delete, and (when `FERNET_KEY` is set) encrypt → decode round-trip.
-
-## Encoded IDs: important limitation
-
-`GET /v1/jobs?encode=true` encrypts IDs using Fernet if configured. `/v1/decode` is deliberately write-token protected; do not ship that secret to a public script. If a client has the decryption key, a determined user can extract it, so encoding is obfuscation, not access control. The secure pattern is to keep secrets server-side and issue short-lived signed/authorized hop responses. Fernet encrypts the returned ID but does not make an exposed client key secret.
+Covers both platforms: health, auth rejection, report validation/upsert, filters, event/boss summaries, fullmoon shorthand, opaque encode output, **absence of `/v1/decode`**, delete, 404/malformed-JSON, and KV persistence through the Worker entry point.
 
 ## Production protection
 
-This has no fixed request rate limit, but requires a strong write token and validates payload sizes (body capped at `MAX_BODY_BYTES`, `job_id` 8–128 chars, ≤50 bosses/events, `players` 0–100). Avoid unbounded public writes: rotate/revoke tokens, use HTTPS, cap request body at the proxy, add per-token quotas or proof-of-work if abused, and log rejections. Current storage is in-memory and single-process; it resets on restart and is not shared by multiple workers. For scale, replace the Map storage with Redis (TTL per key, atomic upsert, shared stats) and run behind a proxy. Add reporter identity/signatures and reject implausible heartbeat/player values. Never trust reported boss/event data without server-side verification.
+Writes require a strong token; payloads are validated (body capped, `job_id` 8–128 chars, ≤50 bosses/events, `players` 0–100). Avoid unbounded public writes: rotate/revoke tokens, use HTTPS, cap request body at the proxy, add per-token quotas if abused, and log rejections. Node mode is in-memory and single-process (resets on restart); Workers mode persists in KV but is eventually consistent across edge locations. For stricter consistency, move storage to Durable Objects or Redis. Add reporter identity/signatures and reject implausible heartbeat/player values. Never trust reported boss/event data without server-side verification.
