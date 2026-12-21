@@ -100,10 +100,14 @@ test/test.js   # Node + Worker-entry tests with mock KV
 wrangler.toml  # Cloudflare deploy config
 ```
 
+## Roblox notifier example
+
+`examples/roblox_notifier.lua` reports to this Worker with `POST /v1/report`. It accumulates discovered boss/event tags, refreshes reports every 60 seconds, and adds the `near4h` event while the local reset timer has 30 minutes or less remaining. Configure its `WRITE_TOKEN` placeholder privately; do not publish a client script containing the token.
+
 ## Tests
 
 ```sh
 npm test
 ```
 
-Tests cover auth, validation, upsert, filtering, summaries, fullmoon, encrypted responses and storage, legacy-row migration, missing-key rejection, delete, 404, malformed JSON, and Worker KV behavior.
+Tests cover auth, validation, upsert, filtering, summaries, fullmoon, encrypted responses and storage, legacy-row migration, missing-key rejection, delete, branded landing/404, malformed JSON, and Worker KV behavior.
