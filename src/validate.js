@@ -1,8 +1,6 @@
 /**
- * Payload validation mirroring the Pydantic `Report` model of the original service:
- *   job_id: str (8..128), place_id: int > 0 (default 2753915549),
- *   players: int 0..100 (default 0), bosses: list[str] <= 50,
- *   events: list[str] <= 50, region: str|null <= 32
+ * Report validation. The report title is a dynamic category key, for example
+ * `fullmoon`, `rip_indra`, or a fruit name. Each (job_id, title) is its own row.
  */
 
 export const DEFAULT_PLACE_ID = 2753915549;
@@ -51,6 +49,11 @@ export function validateReport(body) {
     throw new ValidationError('job_id must be a string of length 8..128');
   }
 
+  if (!isString(body.title) || !body.title.trim() || body.title.trim().length > 64) {
+    throw new ValidationError('title must be a non-empty string of at most 64 characters');
+  }
+  const title = body.title.trim().toLowerCase();
+
   let placeId = DEFAULT_PLACE_ID;
   if (body.place_id !== undefined) {
     if (!isInt(body.place_id) || body.place_id <= 0) {
@@ -67,6 +70,14 @@ export function validateReport(body) {
     players = body.players;
   }
 
+  let sea = 0;
+  if (body.sea !== undefined) {
+    if (!isInt(body.sea) || body.sea < 0 || body.sea > 3) {
+      throw new ValidationError('sea must be an integer in 0..3');
+    }
+    sea = body.sea;
+  }
+
   const bosses = checkStringList(body.bosses, 'bosses', 64);
   const events = checkStringList(body.events, 'events', 64);
 
@@ -78,5 +89,5 @@ export function validateReport(body) {
     region = body.region;
   }
 
-  return { job_id: jobId, place_id: placeId, players, bosses, events, region };
+  return { job_id: jobId, title, place_id: placeId, players, sea, bosses, events, region };
 }

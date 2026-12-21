@@ -1,9 +1,13 @@
 import { Hono } from 'hono';
 import { parseConfig } from './config.js';
-import { MemoryStore, createStore } from './store.js';
+import { KvStore, MemoryStore, createStore } from './store.js';
 import { assertToken } from './auth.js';
 import { validateReport, ValidationError } from './validate.js';
-import { encryptFernet, fingerprintJobId } from './fernet.js';
+import {
+  encryptFernet,
+  fingerprintJobId,
+  fingerprintJobTitleFromJobHash,
+} from './fernet.js';
 import { httpError } from './errors.js';
 
 function parseLimit(raw) {
@@ -13,6 +17,35 @@ function parseLimit(raw) {
     throw httpError(400, 'limit must be an integer in 1..1000');
   }
   return limit;
+}
+
+const API_ROUTES = Object.freeze([
+  { method: 'GET', path: '/', description: 'API landing page' },
+  { method: 'GET', path: '/health', description: 'service, storage, and configuration health' },
+  { method: 'POST', path: '/v1/report', description: 'submit one title report; requires Authorization token' },
+  { method: 'GET', path: '/v1/titles', description: 'list title groups' },
+  { method: 'GET', path: '/v1/jobs', description: 'list jobs; filter with ?title=fullmoon' },
+  { method: 'GET', path: '/v1/fullmoon', description: 'list fullmoon jobs' },
+  { method: 'GET', path: '/v1/events', description: 'event/title counts' },
+  { method: 'GET', path: '/v1/bosses', description: 'boss/title counts' },
+  { method: 'DELETE', path: '/v1/jobs/{raw_job_id}', description: 'delete a job; requires Authorization token' },
+]);
+
+function normalizedTitle(value) {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+function legacyTitles(row) {
+  const titles = new Set();
+  if (typeof row.title === 'string' && row.title.trim()) {
+    titles.add(normalizedTitle(row.title));
+  } else {
+    for (const value of [...(row.bosses || []), ...(row.events || [])]) {
+      if (typeof value === 'string' && value.trim()) titles.add(normalizedTitle(value));
+    }
+  }
+  if (titles.size === 0) titles.add('general');
+  return [...titles];
 }
 
 export function createApp({ config, store } = {}) {
@@ -27,39 +60,62 @@ export function createApp({ config, store } = {}) {
   }
 
   /**
-   * Encrypt any legacy plaintext rows left by an earlier deployment before
-   * returning the list. The storage index is a SHA-256 fingerprint, not the ID.
+   * Return one row per (raw Job ID, title). Migrate earlier storage formats
+   * without decrypting their existing Fernet tokens.
    */
-  async function listEncryptedRows() {
+  async function listTitleRows() {
     requireFernetKey();
-    const rows = await st.list();
+    const storedRows = await st.list();
     const byStorageId = new Map();
 
-    for (const row of rows) {
-      if (row._storage_id) {
+    for (const row of storedRows) {
+      if (row._storage_id && row._job_hash && row.title) {
         byStorageId.set(row._storage_id, row);
         continue;
       }
 
-      // One-time migration for rows written by the previous plaintext-at-rest version.
-      const rawId = String(row.job_id ?? '');
-      if (!rawId) continue;
-      const storageId = await fingerprintJobId(rawId);
-      let migrated = await st.get(storageId);
-      if (!migrated) {
-        migrated = {
-          ...row,
-          job_id: await encryptFernet(rawId, cfg.fernetKey),
-          _storage_id: storageId,
-        };
-        await st.put(storageId, migrated);
-        migrated = (await st.get(storageId)) || migrated;
+      const isPlaintextLegacy = !row._storage_id;
+      const rawId = isPlaintextLegacy ? String(row.job_id ?? '') : null;
+      if (isPlaintextLegacy && !rawId) continue;
+
+      // Before title-indexing, _storage_id was just the Job ID fingerprint.
+      const jobHash = row._job_hash
+        || row._storage_id
+        || await fingerprintJobId(rawId);
+      const encryptedId = isPlaintextLegacy
+        ? await encryptFernet(rawId, cfg.fernetKey)
+        : row.job_id;
+
+      for (const title of legacyTitles(row)) {
+        const storageId = await fingerprintJobTitleFromJobHash(jobHash, title);
+        let migrated = await st.get(storageId);
+        if (!migrated) {
+          migrated = {
+            ...row,
+            job_id: encryptedId,
+            title,
+            sea: Number.isInteger(row.sea) ? row.sea : 0,
+            _job_hash: jobHash,
+            _storage_id: storageId,
+          };
+          await st.put(storageId, migrated);
+          migrated = (await st.get(storageId)) || migrated;
+        }
+        byStorageId.set(storageId, migrated);
       }
-      await st.delete(rawId);
-      byStorageId.set(storageId, migrated);
+
+      const oldStorageId = row._storage_id || rawId;
+      if (oldStorageId) await st.delete(oldStorageId);
     }
 
     return [...byStorageId.values()];
+  }
+
+  function publicRow(row) {
+    const item = { ...row };
+    delete item._storage_id;
+    delete item._job_hash;
+    return item;
   }
 
   /** Branded API landing page. */
@@ -97,7 +153,7 @@ export function createApp({ config, store } = {}) {
   <main>
     <div class="eyebrow">Blox Fruits · API</div>
     <h1>Job Index <span>API</span></h1>
-    <p class="intro">A lightweight job-report API. Job IDs are encrypted before storage; decoding stays client-side.</p>
+    <p class="intro">A lightweight job-report API. Job IDs are encrypted before storage; titles are indexed separately.</p>
     <div class="links">
       <a class="button discord" href="https://discord.gg/gkE38jAMg" target="_blank" rel="noopener noreferrer">Join TrieuDZ Discord ↗</a>
       <a class="button health" href="/health">Check API health</a>
@@ -105,21 +161,60 @@ export function createApp({ config, store } = {}) {
     <h2>Endpoints</h2>
     <div class="routes">
       <div class="route"><span class="method">GET</span><code>/health</code><span>service status</span></div>
-      <div class="route"><span class="method">GET</span><code>/v1/jobs</code><span>encrypted job list</span></div>
-      <div class="route"><span class="method">POST</span><code>/v1/report</code><span>submit a job report · token required</span></div>
+      <div class="route"><span class="method">GET</span><code>/v1/titles</code><span>dynamic title groups</span></div>
+      <div class="route"><span class="method">GET</span><code>/v1/jobs?title=fullmoon</code><span>jobs for a title</span></div>
+      <div class="route"><span class="method">POST</span><code>/v1/report</code><span>submit a title report · token required</span></div>
     </div>
     <footer>Built by Trieu · <a href="https://discord.gg/gkE38jAMg" target="_blank" rel="noopener noreferrer">discord.gg/gkE38jAMg</a></footer>
   </main>
 </body>
 </html>`));
 
-  /** GET /health */
   app.get('/health', async (c) => {
-    const rows = await st.list();
-    return c.json({ ok: true, jobs: rows.length, ttl_seconds: cfg.ttlSeconds });
+    const storageBackend = st instanceof KvStore ? 'cloudflare-kv' : 'memory';
+    let jobs = null;
+    let storageStatus = 'ok';
+
+    try {
+      jobs = (await st.list()).length;
+    } catch (error) {
+      storageStatus = 'error';
+      console.error('Health check could not read storage:', error);
+    }
+
+    const ready = storageStatus === 'ok' && Boolean(cfg.writeToken) && Boolean(cfg.fernetKey);
+    const status = storageStatus !== 'ok' ? 'unhealthy' : ready ? 'ready' : 'degraded';
+    const response = {
+      ok: storageStatus === 'ok',
+      ready,
+      status,
+      service: 'Blox Fruits Job Index API',
+      version: '2.0.0',
+      timestamp: new Date().toISOString(),
+      // Preserve the original top-level fields for existing clients.
+      jobs,
+      ttl_seconds: cfg.ttlSeconds,
+      max_body_bytes: cfg.maxBodyBytes,
+      storage: {
+        backend: storageBackend,
+        status: storageStatus,
+        persistent: storageBackend === 'cloudflare-kv',
+        jobs,
+        effective_ttl_seconds: st.ttlSeconds ?? cfg.ttlSeconds,
+      },
+      configuration: {
+        write_token_configured: Boolean(cfg.writeToken),
+        fernet_key_configured: Boolean(cfg.fernetKey),
+        ttl_seconds: cfg.ttlSeconds,
+        max_body_bytes: cfg.maxBodyBytes,
+      },
+      routes: API_ROUTES,
+    };
+
+    return c.json(response, storageStatus === 'ok' ? 200 : 503);
   });
 
-  /** POST /v1/report — encrypt the full ID, then store only the Fernet token. */
+  /** POST a report; each title becomes its own record for the same job. */
   app.post('/v1/report', async (c) => {
     assertToken(c.req.header('authorization'), cfg);
 
@@ -138,101 +233,110 @@ export function createApp({ config, store } = {}) {
     const report = validateReport(body);
     requireFernetKey();
 
-    const rawId = report.job_id;
-    const storageId = await fingerprintJobId(rawId);
-
-    // Remove a same-ID plaintext row created before this encrypted-at-rest release.
-    const legacy = await st.get(rawId);
-    if (legacy && !legacy._storage_id && legacy.job_id === rawId) {
-      await st.delete(rawId);
-    }
-
-    const encryptedId = await encryptFernet(rawId, cfg.fernetKey);
+    const jobHash = await fingerprintJobId(report.job_id);
+    const storageId = await fingerprintJobTitleFromJobHash(jobHash, report.title);
+    const encryptedId = await encryptFernet(report.job_id, cfg.fernetKey);
     await st.put(storageId, {
       ...report,
       job_id: encryptedId,
+      _job_hash: jobHash,
       _storage_id: storageId,
     });
     const row = await st.get(storageId);
-    return c.json({ ok: true, encoded: true, updated_at: row.updated_at });
+    return c.json({
+      ok: true,
+      encoded: true,
+      title: report.title,
+      updated_at: row.updated_at,
+    });
   });
 
-  /** GET /v1/jobs — IDs are always encrypted at rest and in API responses. */
-  async function listJobs(c, { event: eventOverride } = {}) {
+  async function listJobs(c, overrides = {}) {
     const q = c.req.query();
-    const event = eventOverride ?? q.event ?? null;
-    const boss = q.boss ?? null;
+    const titleParam = overrides.title ?? q.title;
+    const title = titleParam === undefined ? null : normalizedTitle(titleParam);
+    const event = q.event ? normalizedTitle(q.event) : null;
+    const boss = q.boss ? normalizedTitle(q.boss) : null;
     const exclude = q.exclude;
     const limit = parseLimit(q.limit);
-    const excludeStorageId = exclude === undefined
-      ? null
-      : await fingerprintJobId(String(exclude));
+    const excludedJobHash = exclude === undefined ? null : await fingerprintJobId(String(exclude));
 
-    const rows = await listEncryptedRows();
+    const rows = await listTitleRows();
     const out = [];
     for (const row of rows) {
-      if (excludeStorageId && row._storage_id === excludeStorageId) continue;
-      if (event && !(row.events || []).some((e) => e.toLowerCase() === event.toLowerCase())) continue;
-      if (boss && !(row.bosses || []).some((b) => b.toLowerCase() === boss.toLowerCase())) continue;
-      const item = { ...row };
-      delete item._storage_id;
-      out.push(item);
+      if (excludedJobHash && row._job_hash === excludedJobHash) continue;
+      if (title && normalizedTitle(row.title) !== title) continue;
+      if (event && normalizedTitle(row.title) !== event
+        && !(row.events || []).some((e) => normalizedTitle(e) === event)) continue;
+      if (boss && normalizedTitle(row.title) !== boss
+        && !(row.bosses || []).some((b) => normalizedTitle(b) === boss)) continue;
+      out.push(publicRow(row));
     }
     out.sort((a, b) => (b.updated_at - a.updated_at) || (b.players - a.players));
 
     return c.json({
       count: out.length,
+      title,
       jobs: out.slice(0, limit),
       encoded: true,
     });
   }
 
   app.get('/v1/jobs', (c) => listJobs(c));
-  app.get('/v1/fullmoon', (c) => listJobs(c, { event: 'fullmoon' }));
+  app.get('/v1/fullmoon', (c) => listJobs(c, { title: 'fullmoon' }));
 
-  /** GET /v1/events — event -> number of reported jobs. */
+  app.get('/v1/titles', async (c) => {
+    const rows = await listTitleRows();
+    const titles = {};
+    for (const row of rows) titles[row.title] = (titles[row.title] || 0) + 1;
+    return c.json({ count: Object.keys(titles).length, titles });
+  });
+
   app.get('/v1/events', async (c) => {
-    const rows = await st.list();
-    const counts = {};
+    const rows = await listTitleRows();
+    const events = {};
     for (const row of rows) {
-      for (const event of row.events || []) counts[event] = (counts[event] || 0) + 1;
-    }
-    return c.json({ count: rows.length, events: counts, ttl_seconds: cfg.ttlSeconds });
-  });
-
-  /** GET /v1/bosses — boss -> number of reported jobs. */
-  app.get('/v1/bosses', async (c) => {
-    const rows = await st.list();
-    const counts = {};
-    for (const row of rows) {
-      for (const b of row.bosses || []) counts[b] = (counts[b] || 0) + 1;
-    }
-    return c.json({ count: rows.length, bosses: counts });
-  });
-
-  /**
-   * DELETE /v1/jobs/:job_id — manually remove a job (token required).
-   * NOTE: there is intentionally NO /v1/decode endpoint — decoding happens
-   * client-side (your Lua script) so the server never returns plaintext IDs.
-   */
-  app.delete('/v1/jobs/:job_id', async (c) => {
-    assertToken(c.req.header('authorization'), cfg);
-    const rawId = c.req.param('job_id');
-    const storageId = await fingerprintJobId(rawId);
-    let existed = await st.delete(storageId);
-
-    // Allow deleting a legacy plaintext record during the migration window.
-    if (!existed) {
-      const legacy = await st.get(rawId);
-      if (legacy && !legacy._storage_id && legacy.job_id === rawId) {
-        existed = await st.delete(rawId);
+      if (row.events?.length) {
+        for (const event of row.events) events[event] = (events[event] || 0) + 1;
+      } else {
+        events[row.title] = (events[row.title] || 0) + 1;
       }
     }
-    return c.json({ deleted: existed });
+    return c.json({ count: rows.length, events, ttl_seconds: cfg.ttlSeconds });
+  });
+
+  app.get('/v1/bosses', async (c) => {
+    const rows = await listTitleRows();
+    const bosses = {};
+    for (const row of rows) {
+      if (row.bosses?.length) {
+        for (const boss of row.bosses) bosses[boss] = (bosses[boss] || 0) + 1;
+      } else if (row.title) {
+        bosses[row.title] = (bosses[row.title] || 0) + 1;
+      }
+    }
+    return c.json({ count: rows.length, bosses });
+  });
+
+  /** Remove every title record for a raw Job ID; optionally scope by ?title=. */
+  app.delete('/v1/jobs/:job_id', async (c) => {
+    assertToken(c.req.header('authorization'), cfg);
+    const jobHash = await fingerprintJobId(c.req.param('job_id'));
+    const titleParam = c.req.query('title');
+    const title = titleParam === undefined ? null : normalizedTitle(titleParam);
+    const rows = await listTitleRows();
+    const matches = rows.filter((row) => row._job_hash === jobHash && (!title || row.title === title));
+    const deleted = await Promise.all(matches.map((row) => st.delete(row._storage_id)));
+    const deletedCount = deleted.filter(Boolean).length;
+    return c.json({ deleted: deletedCount > 0, count: deletedCount });
   });
 
   app.notFound((c) => c.json({
     detail: 'Not Found',
+    method: c.req.method,
+    path: new URL(c.req.url).pathname,
+    hint: 'Submit a title report with POST /v1/report; view records with GET /v1/jobs?title=<title>; check storage with GET /health. There is no /push or /trieudz route.',
+    routes: API_ROUTES,
     by: 'Trieu',
     discord: 'https://discord.gg/gkE38jAMg',
   }, 404));
