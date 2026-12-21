@@ -197,7 +197,7 @@ local function checkLocalReset()
     local now = os.clock()
 
     if elapsed then
-        if now - lastResetLogAt >= RESET_LOG_INTERVAL then
+        if lastResetLogAt == 0 or now - lastResetLogAt >= RESET_LOG_INTERVAL then
             local label = remain <= WARN and "⚠️ SẮP RESET" or (remain < 3600 and "🟡" or "✅")
             print(string.format(
                 "[RESET] %s | Đã chạy: %s | Còn: %s | Loc: %s",
@@ -219,7 +219,7 @@ local function checkLocalReset()
             dirty = true
         end
     else
-        if now - lastResetLogAt >= RESET_LOG_INTERVAL then
+        if lastResetLogAt == 0 or now - lastResetLogAt >= RESET_LOG_INTERVAL then
             print("[RESET] Không tìm thấy _WorldOrigin/Locations/TimeIn")
             lastResetLogAt = now
         end
