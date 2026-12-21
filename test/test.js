@@ -1,4 +1,12 @@
-/** End-to-end tests for the Node app and Cloudflare Worker entry point. */
+/**
+ * End-to-end tests — no network server needed; calls app.fetch / worker.fetch
+ * directly with standard Request objects.
+ *
+ *   npm test
+ *
+ * Part 1: Node-style app (in-memory store)
+ * Part 2: Cloudflare Worker entry point (mock KV binding)
+ */
 
 process.env.WRITE_TOKEN = process.env.WRITE_TOKEN || 'test-write-token-123';
 process.env.JOB_TTL_SECONDS = process.env.JOB_TTL_SECONDS || '120';
@@ -17,76 +25,88 @@ const FERNET_KEY = process.env.FERNET_KEY;
 let passed = 0;
 
 async function call(fetchFn, method, path, { token, body, headers = {} } = {}) {
-  const requestHeaders = { ...headers };
-  if (token) requestHeaders.authorization = `Bearer ${token}`;
-  if (body !== undefined) requestHeaders['content-type'] = 'application/json';
-  const response = await fetchFn(new Request(`http://test.local${path}`, {
-    method,
-    headers: requestHeaders,
-    body: body !== undefined
-      ? (typeof body === 'string' ? body : JSON.stringify(body))
-      : undefined,
-  }));
+  const h = { ...headers };
+  if (token) h.authorization = `Bearer ${token}`;
+  if (body !== undefined) h['content-type'] = 'application/json';
+  const res = await fetchFn(
+    new Request(`http://test.local${path}`, {
+      method,
+      headers: h,
+      body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
+    }),
+  );
   let json = null;
-  try { json = await response.json(); } catch { /* non-JSON */ }
-  return { status: response.status, json };
+  try {
+    json = await res.json();
+  } catch {
+    /* non-JSON body */
+  }
+  return { status: res.status, json };
 }
 
 function test(name, fn) {
-  return Promise.resolve().then(fn).then(() => {
-    passed += 1;
-    console.log(`  ok  ${name}`);
-  }).catch((err) => {
-    console.error(`FAIL  ${name}`);
-    console.error(err);
-    process.exitCode = 1;
-  });
+  return Promise.resolve()
+    .then(fn)
+    .then(() => {
+      passed += 1;
+      console.log(`  ok  ${name}`);
+    })
+    .catch((err) => {
+      console.error(`FAIL  ${name}`);
+      console.error(err);
+      process.exitCode = 1;
+    });
 }
 
+/** Minimal Cloudflare KV namespace mock (expirationTtl ignored — fine for tests). */
 class MockKv {
-  constructor() { this.data = new Map(); }
-  async get(key, type) {
-    const value = this.data.get(key);
-    if (value === undefined) return null;
-    return type === 'json' ? JSON.parse(value) : value;
+  constructor() {
+    this.data = new Map();
   }
-  async put(key, value) { this.data.set(key, value); }
-  async delete(key) { this.data.delete(key); }
+  async get(key, type) {
+    const v = this.data.get(key);
+    if (v === undefined) return null;
+    return type === 'json' ? JSON.parse(v) : v;
+  }
+  async put(key, value) {
+    this.data.set(key, value);
+  }
+  async delete(key) {
+    this.data.delete(key);
+  }
   async list({ prefix = '', cursor, limit = 1000 } = {}) {
-    const names = [...this.data.keys()].filter((key) => key.startsWith(prefix)).sort().slice(0, limit);
+    const names = [...this.data.keys()].filter((k) => k.startsWith(prefix)).sort().slice(0, limit);
     return { keys: names.map((name) => ({ name })), list_complete: true, cursor };
   }
 }
 
-async function runSuite(label, callFn, clearJobs) {
+async function runSuite(label, callFn, freshJobs) {
   console.log(`\n${label}`);
 
   await test('GET /health returns ok', async () => {
     const { status, json } = await callFn('GET', '/health');
     assert.equal(status, 200);
     assert.equal(json.ok, true);
-    assert.equal(json.jobs, 0);
+    assert.equal(typeof json.ttl_seconds, 'number');
   });
 
   await test('POST /v1/report rejects missing/wrong token (401)', async () => {
-    const body = { job_id: 'JOB_TEST_0001', title: 'fullmoon' };
-    assert.equal((await callFn('POST', '/v1/report', { body })).status, 401);
-    assert.equal((await callFn('POST', '/v1/report', { token: 'wrong', body })).status, 401);
+    assert.equal((await callFn('POST', '/v1/report', { body: { job_id: 'JOB_TEST_0001' } })).status, 401);
+    assert.equal(
+      (await callFn('POST', '/v1/report', { token: 'wrong', body: { job_id: 'JOB_TEST_0001' } })).status,
+      401,
+    );
   });
 
-  await test('POST /v1/report validates title, job, sea, and player fields (422)', async () => {
+  await test('POST /v1/report validates payload (422)', async () => {
     const cases = [
-      { job_id: 'short', title: 'fullmoon' },
-      { job_id: 'JOB_TEST_0001' },
-      { job_id: 'JOB_TEST_0001', title: '  ' },
-      { job_id: 'JOB_TEST_0001', title: 'x'.repeat(65) },
-      { job_id: 'JOB_TEST_0001', title: 'fullmoon', players: 101 },
-      { job_id: 'JOB_TEST_0001', title: 'fullmoon', players: -1 },
-      { job_id: 'JOB_TEST_0001', title: 'fullmoon', sea: 4 },
-      { job_id: 'JOB_TEST_0001', title: 'fullmoon', place_id: 0 },
-      { job_id: 'JOB_TEST_0001', title: 'fullmoon', bosses: Array(51).fill('b') },
-      { job_id: 'JOB_TEST_0001', title: 'fullmoon', events: 'fullmoon' },
-      { job_id: 'JOB_TEST_0001', title: 'fullmoon', region: 'x'.repeat(33) },
+      { job_id: 'short' },
+      { job_id: 'JOB_TEST_0002', players: 101 },
+      { job_id: 'JOB_TEST_0002', players: -1 },
+      { job_id: 'JOB_TEST_0002', place_id: 0 },
+      { job_id: 'JOB_TEST_0002', bosses: Array(51).fill('b') },
+      { job_id: 'JOB_TEST_0002', events: 'fullmoon' },
+      { job_id: 'JOB_TEST_0002', region: 'x'.repeat(33) },
     ];
     for (const body of cases) {
       const { status } = await callFn('POST', '/v1/report', { token: TOKEN, body });
@@ -94,127 +114,124 @@ async function runSuite(label, callFn, clearJobs) {
     }
   });
 
-  await test('reports/lists fail closed without FERNET_KEY', async () => {
+  await test('API fails closed when FERNET_KEY is missing', async () => {
     const noKeyConfig = { ...parseConfig(process.env), fernetKey: '' };
     const noKeyApp = createApp({ config: noKeyConfig, store: new MemoryStore(noKeyConfig.ttlSeconds) });
     const noKeyCall = (method, path, options) => call(noKeyApp.fetch.bind(noKeyApp), method, path, options);
-    assert.equal((await noKeyCall('POST', '/v1/report', {
+    const post = await noKeyCall('POST', '/v1/report', {
       token: TOKEN,
-      body: { job_id: 'JOB_TEST_NO_KEY', title: 'fullmoon' },
-    })).status, 503);
-    assert.equal((await noKeyCall('GET', '/v1/jobs')).status, 503);
+      body: { job_id: 'JOB_TEST_NO_KEY' },
+    });
+    assert.equal(post.status, 503);
+    const list = await noKeyCall('GET', '/v1/jobs');
+    assert.equal(list.status, 503);
   });
 
-  await test('same (job_id,title) updates one row with sea and players', async () => {
-    await clearJobs();
+  await test('POST /v1/report upserts and refreshes one row', async () => {
+    await freshJobs();
     const body = {
       job_id: 'JOB_TEST_0001',
-      title: ' FullMoon ',
-      sea: 3,
       players: 8,
-      place_id: 7449423635,
+      bosses: ['rip_indra'],
+      events: ['fullmoon'],
+      region: 'vn',
     };
     const first = await callFn('POST', '/v1/report', { token: TOKEN, body });
     assert.equal(first.status, 200);
     assert.equal(first.json.ok, true);
     assert.equal(first.json.encoded, true);
-    assert.equal(first.json.title, 'fullmoon');
 
-    const again = await callFn('POST', '/v1/report', {
-      token: TOKEN,
-      body: { ...body, title: 'fullmoon', sea: 2, players: 9 },
-    });
+    const again = await callFn('POST', '/v1/report', { token: TOKEN, body: { ...body, players: 9 } });
     assert.equal(again.status, 200);
 
-    const list = await callFn('GET', '/v1/jobs?title=FULLMOON');
+    const list = await callFn('GET', '/v1/jobs');
     assert.equal(list.json.count, 1);
-    assert.equal(list.json.title, 'fullmoon');
-    assert.equal(list.json.jobs[0].title, 'fullmoon');
-    assert.equal(list.json.jobs[0].players, 9);
-    assert.equal(list.json.jobs[0].sea, 2);
-    assert.equal(list.json.jobs[0].place_id, 7449423635);
-    assert.ok(list.json.jobs[0].job_id.startsWith('gAAAAA'));
+    assert.equal(list.json.encoded, true);
+    const job = list.json.jobs[0];
+    assert.notEqual(job.job_id, 'JOB_TEST_0001');
+    assert.ok(job.job_id.startsWith('gAAAAA'));
+    assert.equal(job.players, 9);
+    assert.equal(job.place_id, 2753915549);
+    assert.equal(job.region, 'vn');
   });
 
-  await test('a different title creates a separate record for the same Job ID', async () => {
+  await test('GET /v1/jobs supports boss/event/exclude/limit filters', async () => {
     await callFn('POST', '/v1/report', {
       token: TOKEN,
-      body: { job_id: 'JOB_TEST_0001', title: 'rip_indra', sea: 3, players: 9 },
-    });
-    await callFn('POST', '/v1/report', {
-      token: TOKEN,
-      body: { job_id: 'JOB_TEST_0002', title: 'darkbeard', sea: 2, players: 4 },
+      body: { job_id: 'JOB_TEST_0002', players: 3, bosses: ['darkbeard'], events: ['mirage'] },
     });
 
-    const all = await callFn('GET', '/v1/jobs');
-    assert.equal(all.json.count, 3);
-    assert.deepEqual(new Set(all.json.jobs.map((job) => job.title)), new Set(['fullmoon', 'rip_indra', 'darkbeard']));
+    const byBoss = await callFn('GET', '/v1/jobs?boss=rip_indra');
+    assert.equal(byBoss.json.count, 1);
+    assert.ok(byBoss.json.jobs[0].job_id.startsWith('gAAAAA'));
 
-    const fullmoon = await callFn('GET', '/v1/jobs?title=fullmoon');
-    const rip = await callFn('GET', '/v1/jobs?title=rip_indra');
-    assert.equal(fullmoon.json.count, 1);
-    assert.equal(rip.json.count, 1);
-    assert.equal(rip.json.jobs[0].sea, 3);
-  });
+    const byBossCi = await callFn('GET', '/v1/jobs?boss=RIP_INDRA');
+    assert.equal(byBossCi.json.count, 1);
 
-  await test('title groups, event/boss aliases, exclude, and limit work', async () => {
-    const groups = await callFn('GET', '/v1/titles');
-    assert.equal(groups.json.count, 3);
-    assert.equal(groups.json.titles.fullmoon, 1);
-    assert.equal(groups.json.titles.rip_indra, 1);
-    assert.equal(groups.json.titles.darkbeard, 1);
-
-    assert.equal((await callFn('GET', '/v1/jobs?event=fullmoon')).json.count, 1);
-    assert.equal((await callFn('GET', '/v1/jobs?boss=darkbeard')).json.count, 1);
+    const byEvent = await callFn('GET', '/v1/jobs?event=fullmoon');
+    assert.equal(byEvent.json.count, 1);
 
     const excluded = await callFn('GET', '/v1/jobs?exclude=JOB_TEST_0001');
     assert.equal(excluded.json.count, 1);
-    assert.equal(excluded.json.jobs[0].title, 'darkbeard');
+    assert.ok(excluded.json.jobs[0].job_id.startsWith('gAAAAA'));
+    assert.equal(excluded.json.jobs[0].players, 3);
 
-    const limited = await callFn('GET', '/v1/jobs?limit=2');
-    assert.equal(limited.json.jobs.length, 2);
-    assert.equal(limited.json.count, 3);
-    assert.equal((await callFn('GET', '/v1/jobs?limit=0')).status, 400);
+    const limited = await callFn('GET', '/v1/jobs?limit=1');
+    assert.equal(limited.json.jobs.length, 1);
+    assert.equal(limited.json.count, 2);
+
+    const badLimit = await callFn('GET', '/v1/jobs?limit=0');
+    assert.equal(badLimit.status, 400);
   });
 
-  await test('event/boss summaries and /v1/fullmoon work with title rows', async () => {
+  await test('GET /v1/events and /v1/bosses summarize counts', async () => {
     const events = await callFn('GET', '/v1/events');
     assert.equal(events.json.events.fullmoon, 1);
+    assert.equal(events.json.events.mirage, 1);
+    assert.equal(typeof events.json.ttl_seconds, 'number');
+
     const bosses = await callFn('GET', '/v1/bosses');
     assert.equal(bosses.json.bosses.rip_indra, 1);
-
-    const fullmoon = await callFn('GET', '/v1/fullmoon');
-    assert.equal(fullmoon.json.count, 1);
-    assert.equal(fullmoon.json.jobs[0].title, 'fullmoon');
+    assert.equal(bosses.json.bosses.darkbeard, 1);
   });
 
-  await test('all Job IDs are Fernet tokens, never plaintext', async () => {
-    const { json } = await callFn('GET', '/v1/jobs?title=fullmoon');
-    const token = json.jobs[0].job_id;
+  await test('GET /v1/fullmoon is shorthand for event=fullmoon', async () => {
+    const { json } = await callFn('GET', '/v1/fullmoon');
+    assert.equal(json.count, 1);
+    assert.ok(json.jobs[0].job_id.startsWith('gAAAAA'));
+  });
+
+  await test('GET /v1/jobs always returns opaque Fernet tokens', async () => {
+    const { json } = await callFn('GET', '/v1/jobs');
     assert.equal(json.encoded, true);
-    assert.ok(token.startsWith('gAAAAA'));
-    assert.ok(token.length > 80);
-    assert.match(token, /^[A-Za-z0-9_-]+$/);
-    assert.ok(!JSON.stringify(json).includes('JOB_TEST_0001'));
+    const tok = json.jobs[0].job_id;
+    assert.notEqual(tok, 'JOB_TEST_0001');
+    // Fernet tokens are base64url(0x80 || ts(8B) || ...) -> start with "gAAAAA"
+    assert.ok(tok.startsWith('gAAAAA'), `unexpected token prefix: ${tok.slice(0, 8)}`);
+    assert.ok(tok.length > 80);
+    assert.match(tok, /^[A-Za-z0-9_-]+$/, 'token must be url-safe base64');
+    assert.ok(!JSON.stringify(json).includes('JOB_TEST_0001'), 'plaintext job ID leaked');
   });
 
-  await test('no /v1/decode endpoint exists', async () => {
+  await test('no /v1/decode endpoint exists (decode is client-side only)', async () => {
     const res = await callFn('POST', '/v1/decode', { token: TOKEN, body: { job_id: 'gAAAAA...' } });
     assert.equal(res.status, 404);
     assert.equal(res.json.detail, 'Not Found');
   });
 
-  await test('delete removes every title for a Job ID; title query can scope it', async () => {
-    assert.equal((await callFn('DELETE', '/v1/jobs/JOB_TEST_0001')).status, 401);
-    const oneTitle = await callFn('DELETE', '/v1/jobs/JOB_TEST_0001?title=fullmoon', { token: TOKEN });
-    assert.deepEqual(oneTitle.json, { deleted: true, count: 1 });
-    assert.equal((await callFn('GET', '/v1/jobs?title=fullmoon')).json.count, 0);
+  await test('DELETE /v1/jobs/:job_id removes a job (token required)', async () => {
+    const noToken = await callFn('DELETE', '/v1/jobs/JOB_TEST_0002');
+    assert.equal(noToken.status, 401);
 
-    const allTitles = await callFn('DELETE', '/v1/jobs/JOB_TEST_0001', { token: TOKEN });
-    assert.deepEqual(allTitles.json, { deleted: true, count: 1 });
-    assert.deepEqual((await callFn('DELETE', '/v1/jobs/JOB_TEST_0001', { token: TOKEN })).json,
-      { deleted: false, count: 0 });
-    assert.equal((await callFn('GET', '/v1/jobs')).json.count, 1); // JOB_TEST_0002 / darkbeard
+    const del = await callFn('DELETE', '/v1/jobs/JOB_TEST_0002', { token: TOKEN });
+    assert.equal(del.status, 200);
+    assert.equal(del.json.deleted, true);
+
+    const missing = await callFn('DELETE', '/v1/jobs/JOB_TEST_0002', { token: TOKEN });
+    assert.equal(missing.json.deleted, false);
+
+    const list = await callFn('GET', '/v1/jobs');
+    assert.equal(list.json.count, 1);
   });
 
   await test('unknown route returns branded 404 JSON', async () => {
@@ -237,14 +254,15 @@ async function runSuite(label, callFn, clearJobs) {
 }
 
 async function main() {
+  // ---------- Part 1: Node app (in-memory) ----------
   const config = parseConfig(process.env);
-  const nodeStore = new MemoryStore(config.ttlSeconds);
-  const nodeApp = createApp({ config, store: nodeStore });
-  const callNode = (method, path, options) => call(nodeApp.fetch.bind(nodeApp), method, path, options);
-  await runSuite('Node app (in-memory)', callNode, () => nodeStore.clear());
+  const store = new MemoryStore(config.ttlSeconds);
+  const app = createApp({ config, store });
+  const callNode = (m, p, o) => call(app.fetch.bind(app), m, p, o);
+  await runSuite('Node app (in-memory store)', callNode, () => store.clear());
 
-  await test('GET / has TrieuDZ landing page and Discord invite', async () => {
-    const response = await nodeApp.fetch(new Request('http://test.local/'));
+  await test('GET / serves a branded landing page with Trieu Discord link', async () => {
+    const response = await app.fetch(new Request('http://test.local/'));
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type') || '', /text\/html/);
     const html = await response.text();
@@ -252,51 +270,53 @@ async function main() {
     assert.match(html, /https:\/\/discord\.gg\/gkE38jAMg/);
   });
 
-  await test('legacy plaintext data migrates to separate encrypted title rows', async () => {
+  await test('legacy plaintext rows migrate to encrypted values and opaque keys', async () => {
     const legacyStore = new MemoryStore(config.ttlSeconds);
     await legacyStore.put('LEGACY_JOB_0001', {
       job_id: 'LEGACY_JOB_0001',
       place_id: 2753915549,
       players: 5,
-      sea: 1,
-      bosses: ['Darkbeard'],
-      events: ['fullmoon'],
+      bosses: [],
+      events: [],
       region: null,
     });
     const legacyApp = createApp({ config, store: legacyStore });
     const migrated = await call(legacyApp.fetch.bind(legacyApp), 'GET', '/v1/jobs');
     assert.equal(migrated.status, 200);
-    assert.equal(migrated.json.count, 2);
-    assert.ok(migrated.json.jobs.every((row) => row.job_id.startsWith('gAAAAA')));
+    assert.equal(migrated.json.count, 1);
+    assert.ok(migrated.json.jobs[0].job_id.startsWith('gAAAAA'));
     assert.ok(!JSON.stringify(migrated.json).includes('LEGACY_JOB_0001'));
     assert.equal(await legacyStore.get('LEGACY_JOB_0001'), null);
-    assert.equal([...legacyStore.map.values()].length, 2);
+    const stored = [...legacyStore.map.entries()];
+    assert.equal(stored.length, 1);
+    assert.notEqual(stored[0][0], 'LEGACY_JOB_0001');
+    assert.ok(stored[0][1].job_id.startsWith('gAAAAA'));
   });
 
+  // ---------- Part 2: Cloudflare Worker entry (mock KV) ----------
   const kv = new MockKv();
   const env = {
     JOBS: kv,
     WRITE_TOKEN: TOKEN,
-    FERNET_KEY,
+    FERNET_KEY: FERNET_KEY,
     JOB_TTL_SECONDS: '120',
   };
   const ctx = { waitUntil() {}, passThroughOnException() {} };
-  const callWorker = (method, path, options) =>
-    call((request) => worker.fetch(request, env, ctx), method, path, options);
-  await runSuite('Cloudflare Worker (mock KV)', callWorker, () => kv.data.clear());
+  const callWorker = (m, p, o) =>
+    call((req) => worker.fetch(req, env, ctx), m, p, o);
+  await runSuite('Cloudflare Worker (mock KV binding)', callWorker, () => kv.data.clear());
 
-  await test('Worker stores separate encrypted title records under opaque keys', async () => {
+  await test('worker persists encrypted rows under opaque KV indexes', async () => {
     const records = [...kv.data.entries()].filter(([key]) => key.startsWith('job:'));
-    assert.equal(records.length, 1); // only JOB_TEST_0002 / darkbeard remains
-    assert.ok(records.every(([key]) => !key.includes('JOB_TEST_')));
+    assert.ok(records.length > 0, 'expected job:* keys in KV');
+    assert.ok(records.every(([key]) => !key.includes('JOB_TEST_')), 'plaintext ID leaked into KV key');
     for (const [, value] of records) {
       const row = JSON.parse(value);
-      assert.ok(row.job_id.startsWith('gAAAAA'));
-      assert.equal(row.title, 'darkbeard');
-      assert.equal(row.sea, 2);
+      assert.ok(row.job_id.startsWith('gAAAAA'), 'KV value should store a Fernet token');
       assert.ok(!row.job_id.includes('JOB_TEST_'));
     }
-    assert.equal((await callWorker('GET', '/v1/titles')).json.titles.darkbeard, 1);
+    const health = await callWorker('GET', '/health');
+    assert.equal(health.json.jobs, 1); // leftover JOB_TEST_0001
   });
 
   console.log(`\n${passed} passed${process.exitCode ? ', with failures' : ''}`);
