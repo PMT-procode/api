@@ -1,11 +1,11 @@
 # Blox Fruits Job Index API
 
-A small API for indexing server reports. It runs from one Hono codebase in two modes:
+A small title-indexed API for server reports. One Hono codebase runs in two modes:
 
 - **Node.js locally** — in-memory store (`npm start`)
 - **Cloudflare Workers** — KV storage (`npx wrangler deploy`)
 
-The API accepts a raw Job ID, Fernet-encrypts the **entire ID before storing it**, and always returns the Fernet token. There is intentionally **no decode endpoint**: the Roblox Lua client decodes locally with the same key.
+The reporter sends a raw Job ID plus a `title` such as `fullmoon`, `rip_indra`, or `near4h`. The API encrypts the **entire Job ID with Fernet before storing it** and keeps a separate record for each `(Job ID, title)` pair. Re-reporting the same pair updates players, sea, and timestamp instead of duplicating it. There is no decode endpoint; the Lua client decodes locally.
 
 ## Run locally (Node)
 
@@ -30,58 +30,48 @@ wrangler secret put FERNET_KEY           # 32-byte base64url key; use the same k
 wrangler deploy                          # or: npm run deploy
 ```
 
-Local Worker dev: `npx wrangler dev` (uses memory storage if the KV binding is absent).
-
 | Binding / var | Where | Purpose |
 | --- | --- | --- |
-| `JOBS` | KV namespace | job storage with per-key TTL (minimum 60s) |
-| `WRITE_TOKEN` | secret | required for `POST /v1/report` and `DELETE /v1/jobs/:id` |
-| `FERNET_KEY` | secret | required to accept/list jobs; encrypts full Job IDs before storage |
-| `JOB_TTL_SECONDS` | var (default 120) | stale-job TTL |
+| `JOBS` | KV namespace | title-specific job records with per-key TTL (minimum 60s) |
+| `WRITE_TOKEN` | secret | required for report/delete requests |
+| `FERNET_KEY` | secret | required for reports/lists; encrypts full Job IDs |
+| `JOB_TTL_SECONDS` | var (default 120) | time before an unrefreshed title record expires |
 | `MAX_BODY_BYTES` | var (default 32768) | request body cap |
 
-Do not put `WRITE_TOKEN` in a Roblox client or public script. A client-embedded `FERNET_KEY` can be extracted, so it hides IDs from casual inspection but is not a security boundary.
+Do not put `WRITE_TOKEN` in a public client. The Lua decoder needs `FERNET_KEY`, but a client-embedded key can be extracted, so it is obfuscation rather than a security boundary.
 
-## Routes
+## API routes
 
-- `GET /` shows the TrieuDZ-branded API landing page and Discord link.
-- Unknown paths return JSON 404 with the Trieu attribution and Discord invite.
-- `POST /v1/report` accepts a raw report, encrypts its full `job_id`, then stores it. Repeated reports of the same raw ID refresh the same row. Requires `WRITE_TOKEN` and `FERNET_KEY`.
-- `GET /v1/jobs` lists jobs. Each `job_id` is always a Fernet token (`encoded: true`); `?encode=true` is no longer needed. Supports `event=`, `boss=`, `exclude=<raw_job_id>`, and `limit` up to 1000.
-- `GET /v1/fullmoon` is shorthand for `GET /v1/jobs?event=fullmoon`.
-- `GET /v1/events` and `GET /v1/bosses` return counts.
-- `GET /health` returns `{ok, jobs, ttl_seconds}`.
-- `DELETE /v1/jobs/{raw_job_id}` removes a job. Requires `WRITE_TOKEN`.
-- `POST /v1/decode` is intentionally absent; decoding is client-side only.
+- `GET /` — TrieuDZ-branded landing page and Discord link.
+- `POST /v1/report` — submit `{job_id, title, sea, players, place_id}`. Requires `WRITE_TOKEN` and `FERNET_KEY`.
+- `GET /v1/titles` — lists dynamic title groups and their record counts.
+- `GET /v1/jobs?title=fullmoon` — lists only the `fullmoon` group; title matching is case-insensitive. Also supports `boss=`, `event=`, `exclude=<raw_job_id>`, and `limit` up to 1000.
+- `GET /v1/jobs` — all title records; each `jobs[].job_id` is a Fernet token and includes `title`, `sea`, `players`, and timestamps.
+- `GET /v1/fullmoon` — shorthand for `GET /v1/jobs?title=fullmoon`.
+- `GET /v1/events`, `GET /v1/bosses`, `GET /health` — summaries/status.
+- `DELETE /v1/jobs/{raw_job_id}` — removes all title records for that raw ID; add `?title=fullmoon` to remove only one title. Requires `WRITE_TOKEN`.
+- `POST /v1/decode` is intentionally absent; decoding happens client-side.
 
-Example report:
+Example report from Lua or curl:
 
 ```sh
 curl -X POST https://YOUR_WORKER.workers.dev/v1/report \
  -H "Authorization: Bearer $WRITE_TOKEN" \
  -H 'Content-Type: application/json' \
- -d '{"job_id":"ROBLOX_JOB_ID","players":8,"bosses":["rip_indra"],"events":["fullmoon"]}'
+ -d '{"job_id":"ROBLOX_JOB_ID","title":"fullmoon","sea":3,"players":8,"place_id":7449423635}'
 ```
 
-Example read:
+Then browse `https://YOUR_WORKER.workers.dev/v1/jobs?title=fullmoon` or inspect all groups at `/v1/titles`.
 
-```sh
-curl 'https://YOUR_WORKER.workers.dev/v1/jobs?event=fullmoon'
-```
+## Encoding and storage
 
-The response contains an opaque token such as `gAAAAA...` in `jobs[].job_id`. Your Lua client must Fernet-decrypt that value locally using the same `FERNET_KEY`.
+`FERNET_KEY` is URL-safe base64 for exactly 32 random bytes: 16-byte signing key followed by 16-byte encryption key. Fernet encrypts the full raw Job ID using AES-128-CBC and authenticates it with HMAC-SHA256. The Worker stores the token and a SHA-256 index derived from the raw Job ID plus title; the raw ID is not used in KV key names. Different titles for the same Job ID get separate records. Old records are migrated when listed.
 
-## Encoding details
+The Lua client must decode tokens locally with the same `FERNET_KEY`. Never add a decode endpoint or publish `WRITE_TOKEN` in a distributed client.
 
-`FERNET_KEY` is URL-safe base64 for exactly 32 random bytes:
+## Roblox notifier example
 
-```text
-16-byte signing key ‖ 16-byte encryption key
-```
-
-The server receives `a = ROBLOX_JOB_ID`, encrypts the full string using Fernet (AES-128-CBC + HMAC-SHA256), and stores `b`. KV keys use a SHA-256 fingerprint rather than the raw Job ID; stored values contain the Fernet token. `GET /v1/jobs` returns `b`; the client verifies the HMAC and decrypts to recover `a`. Old plaintext records from the previous version are migrated to encrypted values the first time they are listed.
-
-The Lua client needs the same key to decrypt. Anyone who can extract that client key can decode tokens; this is obfuscation, not access control. Never expose `WRITE_TOKEN` in the client.
+`examples/roblox_notifier.lua` calls `/v1/report` once per detected title and sends `sea` and `players`. It reports `near4h` while the local reset timer has 30 minutes or less remaining, and refreshes active titles every 60 seconds so they remain within the API TTL.
 
 ## Project layout
 
@@ -89,14 +79,14 @@ The Lua client needs the same key to decrypt. Anyone who can extract that client
 src/
   worker.js    # Cloudflare Workers entry (KV-backed)
   server.js    # Node.js entry (in-memory store)
-  app.js       # Hono routes, validation, and encrypted-at-rest writes
+  app.js       # Hono routes and title-indexed encrypted writes
   store.js     # MemoryStore + KvStore
   auth.js      # timing-safe write-token check
-  fernet.js    # Fernet encode + opaque SHA-256 storage index (no decrypt)
-  validate.js  # report payload validation
-  config.js    # environment parsing for Node and Workers
+  fernet.js    # Fernet encode + SHA-256 storage indexes (no decrypt)
+  validate.js  # report/title/sea validation
+  config.js    # environment parsing
   errors.js    # HTTP error helper
-test/test.js   # Node + Worker-entry tests with mock KV
+examples/roblox_notifier.lua
 wrangler.toml  # Cloudflare deploy config
 ```
 
@@ -106,4 +96,4 @@ wrangler.toml  # Cloudflare deploy config
 npm test
 ```
 
-Tests cover auth, validation, upsert, filtering, summaries, fullmoon, encrypted responses and storage, legacy-row migration, missing-key rejection, delete, 404, malformed JSON, and Worker KV behavior.
+Tests cover auth, title-specific upserts, multiple titles per Job ID, sea/player fields, title queries, encrypted storage, legacy migration, missing-key rejection, delete, branded landing/404, malformed JSON, and Worker KV behavior.
