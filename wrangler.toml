@@ -3,7 +3,7 @@
 # Local:   npx wrangler dev
 # Must match the Worker project name in the Cloudflare dashboard (CI overrides
 # this name on mismatch and opens a PR — keep them identical to avoid that).
-name = "api2"
+name = "api3"
 main = "src/worker.js"
 compatibility_date = "2026-11-01"
 
