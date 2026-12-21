@@ -33,12 +33,26 @@ export function base64urlToBytes(str) {
   return out;
 }
 
-/** Stable opaque storage index; plaintext job IDs never appear in KV key names. */
-export async function fingerprintJobId(jobId) {
+/** SHA-256 hex helper for opaque storage indexes. */
+async function sha256Hex(value) {
   const digest = new Uint8Array(
-    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(jobId))),
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(value))),
   );
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Stable fingerprint of a raw Job ID; plaintext IDs never appear in KV keys. */
+export async function fingerprintJobId(jobId) {
+  return sha256Hex(String(jobId));
+}
+
+/** Composite index lets one Job ID have a separate record for each title. */
+export async function fingerprintJobTitleFromJobHash(jobHash, title) {
+  return sha256Hex(`${jobHash}:${String(title).trim().toLowerCase()}`);
+}
+
+export async function fingerprintJobTitle(jobId, title) {
+  return fingerprintJobTitleFromJobHash(await fingerprintJobId(jobId), title);
 }
 
 async function getKeys(fernetKey) {

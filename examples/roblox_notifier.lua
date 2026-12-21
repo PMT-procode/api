@@ -1,11 +1,10 @@
--- Roblox job notifier for the Cloudflare Worker API.
+-- Roblox notifier for the Cloudflare Worker API.
+-- Each detected title is posted as its own (Job ID, title) record.
+-- The Worker encrypts the complete raw Job ID with Fernet before storing it.
 --
--- IMPORTANT:
---   * This targets POST /v1/report (not the old /push API with API.id/API.key).
---   * The Worker requires WRITE_TOKEN. Never publish a client script containing it;
---     anyone who can read this script can reuse the token. Use a trusted relay for
---     a publicly distributed client.
---   * The Worker encrypts the entire game.JobId before storing it.
+-- SECURITY: WRITE_TOKEN is a write credential. Anyone who can read a distributed
+-- client script can extract it. Use this only privately, or put a trusted relay
+-- between public clients and the Worker.
 
 local API_URL = "https://api3.trieudzvcl1082.workers.dev"
 local WRITE_TOKEN = "REPLACE_WITH_WORKER_WRITE_TOKEN"
@@ -21,77 +20,49 @@ local request_fn =
     or http_request
     or request
 
-local active = {}
-local sentFruit = {}
-local reportedBosses = {}
-local reportedEvents = {}
-
-local hasReported = false
-local dirty = false
-local lastAttemptAt = 0
-local lastSuccessAt = 0
+local activeSignals = {} -- signal key -> title
+local activeTitles = {} -- title -> set of signal keys (only active signals heartbeat)
+local lastFruit = nil
+local lastHeartbeatAt = 0
+local lastResetLogAt = 0
 local warnedRequest = false
 local warnedToken = false
 
 local HEARTBEAT_SECONDS = 60
-local RETRY_SECONDS = 10
-
 local CYCLE = 14400 -- 4 hours
-local WARN = 1800 -- warn during the final 30 minutes
+local WARN = 1800 -- final 30 minutes
 local RESET_LOG_INTERVAL = 30
-local lastResetLogAt = 0
-local resetEventActive = false
 
-local function toSortedArray(set)
-    local values = {}
-    for value in pairs(set) do
-        table.insert(values, value)
-    end
-    table.sort(values)
-    return values
+local function normalizeTitle(value)
+    return string.lower(tostring(value)):match("^%s*(.-)%s*$"):sub(1, 64)
 end
 
-local function fmt(seconds)
-    seconds = math.max(0, math.floor(seconds))
-    return string.format(
-        "%02d:%02d:%02d",
-        math.floor(seconds / 3600),
-        math.floor((seconds % 3600) / 60),
-        seconds % 60
-    )
+local function getSea()
+    local id = game.PlaceId
+    if id == 2753915549 or id == 85211729168715 then return 1 end
+    if id == 4442272183 or id == 79091703265657 then return 2 end
+    if id == 7449423635 or id == 100117331123089 then return 3 end
+    return 0
 end
 
-local function flushReport()
-    local now = os.clock()
-    if hasReported and now - lastSuccessAt >= HEARTBEAT_SECONDS then
-        dirty = true
-    end
-    if not dirty then return end
-    if lastAttemptAt > 0 and now - lastAttemptAt < RETRY_SECONDS then return end
+local function pushTitle(title)
+    local normalized = normalizeTitle(title)
+    if normalized == "" then return false end
 
     if type(request_fn) ~= "function" then
         if not warnedRequest then
             warn("[API] No HTTP request function is available in this executor")
             warnedRequest = true
         end
-        return
+        return false
     end
     if not WRITE_TOKEN or WRITE_TOKEN == "" or WRITE_TOKEN == "REPLACE_WITH_WORKER_WRITE_TOKEN" then
         if not warnedToken then
-            warn("[API] Set WRITE_TOKEN for the Worker before sending reports")
+            warn("[API] Set WRITE_TOKEN before sending reports")
             warnedToken = true
         end
-        return
+        return false
     end
-
-    lastAttemptAt = now
-    local payload = {
-        job_id = game.JobId,
-        place_id = game.PlaceId,
-        players = #Players:GetPlayers(),
-        bosses = toSortedArray(reportedBosses),
-        events = toSortedArray(reportedEvents),
-    }
 
     local ok, response = pcall(function()
         return request_fn({
@@ -101,51 +72,78 @@ local function flushReport()
                 ["Content-Type"] = "application/json",
                 ["Authorization"] = "Bearer " .. WRITE_TOKEN,
             },
-            Body = HttpService:JSONEncode(payload),
+            Body = HttpService:JSONEncode({
+                job_id = game.JobId,
+                title = normalized,
+                place_id = game.PlaceId,
+                sea = getSea(),
+                players = #Players:GetPlayers(),
+            }),
         })
     end)
 
     if not ok or not response then
-        warn("[API] Report request failed: " .. tostring(response))
-        return
+        warn("[API] Push failed for title " .. normalized .. ": " .. tostring(response))
+        return false
     end
 
     local status = tonumber(response.StatusCode or response.Status or response.status_code)
     if status and (status < 200 or status >= 300) then
-        warn("[API] Report rejected (HTTP " .. tostring(status) .. "): " .. tostring(response.Body or ""))
+        warn("[API] Rejected title " .. normalized .. " (HTTP " .. tostring(status) .. "): " .. tostring(response.Body or ""))
+        return false
+    end
+
+    print(string.format("[API] Updated title=%s | sea=%d | players=%d", normalized, getSea(), #Players:GetPlayers()))
+    return true
+end
+
+local function activate(signalKey, title)
+    local normalized = title and normalizeTitle(title) or nil
+    local previous = activeSignals[signalKey]
+    if previous == normalized then return end
+
+    if previous then
+        local sources = activeTitles[previous]
+        if sources then
+            sources[signalKey] = nil
+            if next(sources) == nil then activeTitles[previous] = nil end
+        end
+    end
+
+    activeSignals[signalKey] = normalized
+    if normalized then
+        local sources = activeTitles[normalized]
+        local wasActive = sources ~= nil
+        if not sources then
+            sources = {}
+            activeTitles[normalized] = sources
+        end
+        sources[signalKey] = true
+        if not wasActive then pushTitle(normalized) end
+    end
+end
+
+local function check(name, condition, useResultName)
+    local ok, result = pcall(condition)
+    local detected = ok and result ~= nil and result ~= false
+    if not detected then
+        activate(name, nil)
         return
     end
 
-    dirty = false
-    hasReported = true
-    lastSuccessAt = os.clock()
+    local title = name
+    if useResultName and type(result) == "string" then
+        title = result
+    end
+    activate(name, title)
 end
 
-local function send(name, category)
-    local tag = string.lower(tostring(name)):sub(1, 64)
-    if tag == "" then return end
-
-    local target = category == "event" and reportedEvents or reportedBosses
-    target[tag] = true
-    dirty = true
-end
-
-local function check(name, condition, category, useResultName)
-    local ok, result = pcall(condition)
-    local detected = ok and result ~= nil and result ~= false
-
-    if detected then
-        local reportName = name
-        if useResultName and type(result) == "string" then
-            reportName = result
-        end
-        local state = string.lower(tostring(reportName))
-        if active[name] ~= state then
-            active[name] = state
-            send(reportName, category)
-        end
-    else
-        active[name] = nil
+local function heartbeatActiveTitles()
+    local now = os.clock()
+    if now - lastHeartbeatAt < HEARTBEAT_SECONDS then return end
+    lastHeartbeatAt = now
+    for title in pairs(activeTitles) do
+        pushTitle(title)
     end
 end
 
@@ -160,20 +158,22 @@ local function getFruit()
     end
 end
 
-local function getSea()
-    local id = game.PlaceId
-    if id == 2753915549 or id == 85211729168715 then return 1 end
-    if id == 4442272183 or id == 79091703265657 then return 2 end
-    if id == 7449423635 or id == 100117331123089 then return 3 end
-    return 0
-end
-
 local function enemy(name)
     return function()
         local enemies = workspace:FindFirstChild("Enemies")
         return RS:FindFirstChild(name)
             or (enemies and enemies:FindFirstChild(name))
     end
+end
+
+local function fmt(seconds)
+    seconds = math.max(0, math.floor(seconds))
+    return string.format(
+        "%02d:%02d:%02d",
+        math.floor(seconds / 3600),
+        math.floor((seconds % 3600) / 60),
+        seconds % 60
+    )
 end
 
 local function getResetInfo()
@@ -205,29 +205,13 @@ local function checkLocalReset()
             ))
             lastResetLogAt = now
         end
-
-        local nearReset = remain <= WARN
-        if nearReset ~= resetEventActive then
-            resetEventActive = nearReset
-            if nearReset then
-                reportedEvents["near4h"] = true
-                print("[API] Added near4h event to this server report")
-            else
-                reportedEvents["near4h"] = nil
-                print("[API] Removed near4h event after the reset window")
-            end
-            dirty = true
-        end
+        activate("near4h", remain <= WARN and "near4h" or nil)
     else
         if lastResetLogAt == 0 or now - lastResetLogAt >= RESET_LOG_INTERVAL then
             print("[RESET] Không tìm thấy _WorldOrigin/Locations/TimeIn")
             lastResetLogAt = now
         end
-        if resetEventActive then
-            resetEventActive = false
-            reportedEvents["near4h"] = nil
-            dirty = true
-        end
+        activate("near4h", nil)
     end
 end
 
@@ -235,27 +219,27 @@ while task.wait(5) do
     local sea = getSea()
 
     if sea == 2 then
-        check("dark", enemy("Darkbeard"), "boss")
-        check("captain", enemy("Cursed Captain"), "boss")
+        check("darkbeard", enemy("Darkbeard"))
+        check("cursed_captain", enemy("Cursed Captain"))
 
-        local swordNames = { "Shizu", "Oroshi", "Saishi" }
+        local swordTitles = { "shizu", "oroshi", "saishi" }
         local remotes = RS:FindFirstChild("Remotes")
         local commF = remotes and remotes:FindFirstChild("CommF_")
         for i = 1, 3 do
-            local swordName = swordNames[i]
-            check(swordName, function()
+            local title = swordTitles[i]
+            check(title, function()
                 if not commF then return false end
                 local ok, result = pcall(commF.InvokeServer, commF, "LegendarySwordDealer", tostring(i))
                 return ok and result
-            end, "event")
+            end)
         end
     end
 
     if sea == 3 then
-        check("mebeo", enemy("Cake Queen"), "boss")
-        check("rip", enemy("Rip Indra"), "boss")
-        check("doughv2", enemy("Dough King"), "boss")
-        check("doughv1", enemy("Cake Prince"), "boss")
+        check("cake_queen", enemy("Cake Queen"))
+        check("rip_indra", enemy("Rip Indra"))
+        check("dough_king", enemy("Dough King"))
+        check("cake_prince", enemy("Cake Prince"))
 
         local nearCake = false
         local remotes = RS:FindFirstChild("Remotes")
@@ -275,10 +259,10 @@ while task.wait(5) do
                 nearCake = killCount ~= nil and killCount <= 50
             end
         end
-        check("nearcake", function() return nearCake end, "event")
+        check("nearcake", function() return nearCake end)
 
-        check("tyrant", enemy("Tyrant of the Skies"), "boss")
-        check("reaper", enemy("Soul Reaper"), "boss")
+        check("tyrant_of_the_skies", enemy("Tyrant of the Skies"))
+        check("soul_reaper", enemy("Soul Reaper"))
         check("elite", function()
             local enemies = workspace:FindFirstChild("Enemies")
             local elite = RS:FindFirstChild("Diablo")
@@ -288,34 +272,35 @@ while task.wait(5) do
                 or (enemies and enemies:FindFirstChild("Deandre"))
                 or (enemies and enemies:FindFirstChild("Urban"))
             return elite and elite.Name or nil
-        end, "boss", true)
+        end, true)
 
         local worldOrigin = workspace:FindFirstChild("_WorldOrigin")
         local locations = worldOrigin and worldOrigin:FindFirstChild("Locations")
         if locations then
-            check("daobian", function() return locations:FindFirstChild("Mirage Island") end, "event")
-            check("kitsune", function() return locations:FindFirstChild("Kitsune Island") end, "event")
-            check("prehistoric", function() return locations:FindFirstChild("Prehistoric Island") end, "event")
+            check("mirage_island", function() return locations:FindFirstChild("Mirage Island") end)
+            check("kitsune_island", function() return locations:FindFirstChild("Kitsune Island") end)
+            check("prehistoric_island", function() return locations:FindFirstChild("Prehistoric Island") end)
         end
 
         local sky = Lighting:FindFirstChild("Sky")
         if sky then
             local moon = sky.MoonTextureId
-            check("full_moon", function()
+            check("fullmoon", function()
                 return moon == "http://www.roblox.com/asset/?id=9709149431"
-            end, "event")
+            end)
             check("nearmoon", function()
                 return moon == "http://www.roblox.com/asset/?id=9709149052"
-            end, "event")
+            end)
         end
     end
 
     local fruit = getFruit()
-    if fruit and not sentFruit[fruit] then
-        sentFruit[fruit] = true
-        send(fruit.Name, "event")
+    if fruit ~= lastFruit then
+        if lastFruit then activate(lastFruit, nil) end
+        lastFruit = fruit
+        if fruit then activate(fruit, fruit.Name) end
     end
 
     checkLocalReset()
-    flushReport()
+    heartbeatActiveTitles()
 end
